@@ -6,6 +6,7 @@
 import {
   BASE,
   authHeaders,
+  getOrCreateSessionId,
   postJson,
   getJson,
   reportImpression,
@@ -13,7 +14,7 @@ import {
   pollForToken,
   calibrateClientVersion,
 } from "./lib/upstream.mjs"
-import { FALLBACK_MODEL_IDS, MODEL_LIMITS, parseCatalog } from "./lib/catalog.mjs"
+import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
 
 const PROVIDER = "freepi"
 
@@ -22,8 +23,38 @@ const PROVIDER = "freepi"
 const DEFAULT_LIMIT = { context: 128000, output: 16384 }
 const limitFor = (id) => MODEL_LIMITS[id] ?? DEFAULT_LIMIT
 
+// magpie reads the top-level reasoning/attachment/modalities fields of a model
+// entry (a capabilities object alone is ignored), so both shapes are emitted.
+// variants drive the reasoning-strength picker via reasoning_effort, which the
+// upstream honours on effort-capable models. cost 0: daily credits are free-pi's
+// meter, not the user's money.
+const capsFields = (id) => {
+  const caps = MODEL_CAPS[id] ?? { reasoning: false, effort: false, image: false }
+  return {
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    reasoning: caps.reasoning,
+    attachment: caps.image,
+    modalities: { input: caps.image ? ["text", "image"] : ["text"], output: ["text"] },
+    capabilities: {
+      reasoning: caps.reasoning,
+      toolcall: true,
+      attachment: caps.image,
+      input: { text: true, ...(caps.image ? { image: true } : {}) },
+    },
+    ...(caps.effort
+      ? {
+          variants: {
+            low: { reasoningEffort: "low" },
+            medium: { reasoningEffort: "medium" },
+            high: { reasoningEffort: "high" },
+          },
+        }
+      : {}),
+  }
+}
+
 function modelMeta(id, name, { rate, free } = {}) {
-  const meta = { name: name || id, limit: limitFor(id), tool_call: true }
+  const meta = { name: name || id, limit: limitFor(id), tool_call: true, ...capsFields(id) }
   if (rate != null) meta.rate = Number(rate)
   if (free) meta.free = true
   return meta
@@ -67,6 +98,9 @@ function dailyWindow(me) {
 
 export const FreePiPlugin = async (input) => {
   const opts = () => input?.magpie?.options ?? input?.magpie?.option ?? {}
+  // One stable per-install lease (persisted by getOrCreateSessionId) shared by
+  // every header injection point in this plugin instance.
+  const sessionId = getOrCreateSessionId()
   let adCount = 0 // banner impressions reported by this host process
 
   // The upstream forces clients whose x-client-version is below /client-version.min
@@ -125,7 +159,7 @@ export const FreePiPlugin = async (input) => {
                 if (r.type !== "success") return r
                 let accountId
                 try {
-                  const me = await getJson(`${BASE}/me`, authHeaders(r.token))
+                  const me = await getJson(`${BASE}/me`, authHeaders(r.token, sessionId))
                   if (me.status === 200) accountId = me.body?.handle ?? me.body?.user_id
                 } catch {}
                 // magpie persists an oauth result only when it carries refresh
@@ -148,12 +182,12 @@ export const FreePiPlugin = async (input) => {
           baseURL: `${BASE}/v1`,
           async fetch(req, init) {
             const headers = new Headers(init?.headers)
-            for (const [k, v] of Object.entries(authHeaders(token))) headers.set(k, v)
+            for (const [k, v] of Object.entries(authHeaders(token, sessionId))) headers.set(k, v)
             // Ad gate: upstream 403s logged-in completions (ads_required) unless banner
             // impressions are reported. Fire-and-forget so an ads hiccup never delays
             // or breaks a request; anonymous (trial) requests skip it entirely.
             if (token) {
-              reportImpression(token, { fetchImpl: doFetch })
+              reportImpression(token, { fetchImpl: doFetch, sessionId })
                 .then((n) => {
                   adCount += n
                 })
@@ -170,7 +204,7 @@ export const FreePiPlugin = async (input) => {
         if (opts().adCount !== false && adCount > 0)
           windows.push({ name: "广告展示", display: `本次运行已上报 ${adCount} 条`, aside: true })
         try {
-          const me = await getJson(`${BASE}/me`, authHeaders(auth?.access))
+          const me = await getJson(`${BASE}/me`, authHeaders(auth?.access, sessionId))
           if (me.status === 200) {
             const b = me.body ?? {}
             const w = dailyWindow(b)
@@ -191,7 +225,7 @@ export const FreePiPlugin = async (input) => {
         const token = auth?.type === "oauth" ? auth.access : null
         let r
         try {
-          r = await getJson(`${BASE}/client-version`, authHeaders(token))
+          r = await getJson(`${BASE}/client-version`, authHeaders(token, sessionId))
         } catch {
           return provider.models
         }
@@ -208,6 +242,7 @@ export const FreePiPlugin = async (input) => {
                 id: m.id,
                 name: m.name,
                 limit: limitFor(m.id),
+                ...capsFields(m.id), // per-model caps, not the base model's
                 // magpie-built models carry api.id from the entry we spread; re-point it
                 ...(base.api ? { api: { ...base.api, id: m.id } } : {}),
                 ...(m.rate != null ? { rate: Number(m.rate) } : {}),

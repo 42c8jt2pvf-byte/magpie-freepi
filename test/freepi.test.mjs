@@ -1,11 +1,14 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import { FreePiPlugin, _internal } from "../index.mjs"
 import {
   BASE,
-  SESSION_ID,
   authHeaders,
+  getOrCreateSessionId,
   calibrateClientVersion,
   clampIntervalMs,
   getClientVersion,
@@ -13,6 +16,12 @@ import {
   reportImpression,
 } from "../lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, parseCatalog } from "../lib/catalog.mjs"
+
+// Hermetic state dir: the plugin resolves its per-install session id lazily at
+// call time, so pointing MAGPIE_FREEPI_DIR here keeps tests off the real HOME.
+process.env.MAGPIE_FREEPI_DIR = mkdtempSync(join(tmpdir(), "magpie-freepi-test-"))
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
@@ -56,14 +65,30 @@ const SAMPLE_CATALOG = {
   ],
 }
 
-test("authHeaders: versioned trio plus conditional bearer", () => {
-  const anon = authHeaders(null)
-  assert.equal(anon["x-session-id"], SESSION_ID)
-  assert.equal(anon["x-client-version"], getClientVersion())
-  assert.equal(anon["user-agent"], `free-pi-cli/${getClientVersion()}`)
-  assert.ok(!("authorization" in anon))
-  const authed = authHeaders("jwt")
+test("authHeaders: versioned trio, explicit or lazily resolved session id", () => {
+  const explicit = authHeaders(null, "sess-1")
+  assert.equal(explicit["x-session-id"], "sess-1")
+  assert.equal(explicit["x-client-version"], getClientVersion())
+  assert.equal(explicit["user-agent"], `free-pi-cli/${getClientVersion()}`)
+  assert.ok(!("authorization" in explicit))
+  const anon = authHeaders(null) // no id passed -> the per-install id resolves to a UUID
+  assert.match(anon["x-session-id"], UUID_RE)
+  const authed = authHeaders("jwt", "sess-1")
   assert.equal(authed.authorization, "Bearer jwt")
+})
+
+test("getOrCreateSessionId: persists per install, reuses the file, tolerates a blocked path", () => {
+  const dir = mkdtempSync(join(tmpdir(), "freepi-sess-"))
+  const a = getOrCreateSessionId(dir)
+  assert.match(a, UUID_RE)
+  assert.equal(getOrCreateSessionId(dir), a) // second call reads the file back
+  assert.equal(readFileSync(join(dir, "session-id"), "utf8").trim(), a)
+  const other = getOrCreateSessionId(mkdtempSync(join(tmpdir(), "freepi-sess-")))
+  assert.notEqual(other, a) // per-install isolation
+  // a file squatting on the state path must not crash the header pipeline
+  const blocked = join(mkdtempSync(join(tmpdir(), "freepi-sess-")), "not-a-dir")
+  writeFileSync(blocked, "x")
+  assert.match(getOrCreateSessionId(join(blocked, "sub")), UUID_RE)
 })
 
 test("clampIntervalMs: 5s floor, 60s ceiling, invalid -> 5s", () => {
@@ -101,6 +126,33 @@ test("staticModels: one entry per fallback id, models.dev limits where mapped", 
   assert.deepEqual(models["deepseek-v4-flash"].limit, MODEL_LIMITS["deepseek-v4-flash"])
   assert.equal(models["particle"].limit.context, 128000) // unmapped -> conservative default
   assert.equal(models["deepseek-v4-flash"].tool_call, true)
+})
+
+test("staticModels: capability flags per model, conservative for unknown ids", () => {
+  const models = _internal.staticModels()
+  const particle = models["particle"] // vision + effort-capable
+  assert.equal(particle.reasoning, true)
+  assert.equal(particle.attachment, true)
+  assert.deepEqual(particle.modalities, { input: ["text", "image"], output: ["text"] })
+  assert.equal(particle.capabilities.attachment, true)
+  assert.deepEqual(particle.variants, {
+    low: { reasoningEffort: "low" },
+    medium: { reasoningEffort: "medium" },
+    high: { reasoningEffort: "high" },
+  })
+  assert.equal(particle.cost.input, 0)
+  const ds4 = models["deepseek-v4-flash"] // text-only but still effort-capable
+  assert.equal(ds4.attachment, false)
+  assert.deepEqual(ds4.modalities.input, ["text"])
+  assert.ok(ds4.variants)
+  const mimo = models["mimo-v2.6-flash"] // reasons but takes no reasoning_effort
+  assert.equal(mimo.reasoning, true)
+  assert.equal(mimo.variants, undefined)
+  const unknown = models["abliterated-large-flash"] // not in the caps table
+  assert.equal(unknown.reasoning, false)
+  assert.equal(unknown.attachment, false)
+  assert.equal(unknown.variants, undefined)
+  assert.equal(unknown.cost.input, 0)
 })
 
 test("config hook declares freepi without clobbering user config", async () => {
@@ -222,11 +274,11 @@ test("reportImpression: full flow reports once with the right payload", async ()
       ["/ads/impression", () => json({ ok: true })],
     ],
     async (f) => {
-      const n = await reportImpression("jwt")
+      const n = await reportImpression("jwt", { sessionId: "sess-1" })
       assert.equal(n, 1)
       const next = f.calls.find((c) => c.url.includes("/ads/next"))
       assert.equal(next.headers.authorization, "Bearer jwt")
-      assert.equal(next.headers["x-session-id"], SESSION_ID)
+      assert.equal(next.headers["x-session-id"], "sess-1")
       const imp = f.calls.find((c) => c.url.includes("/ads/impression"))
       assert.deepEqual(JSON.parse(imp.init.body), { ad_id: "a1", click_token: "ct", imp_fired: true })
       assert.ok(f.calls.some((c) => c.url.includes("/imp/px")))
@@ -265,7 +317,10 @@ test("loader.fetch (oauth): injects the header quartet and fires an impression",
       assert.equal(res.status, 200)
       const chat = f.calls.find((c) => c.url.includes("/v1/chat/completions"))
       assert.equal(chat.headers.authorization, "Bearer jwt")
-      assert.equal(chat.headers["x-session-id"], SESSION_ID)
+      // the plugin resolves ONE per-install lease; chat and ad calls share it
+      assert.match(chat.headers["x-session-id"], UUID_RE)
+      const ads = f.calls.find((c) => c.url.includes("/ads/next"))
+      assert.equal(ads.headers["x-session-id"], chat.headers["x-session-id"])
       assert.equal(chat.headers["x-client-version"], getClientVersion())
       assert.equal(chat.headers["user-agent"], `free-pi-cli/${getClientVersion()}`)
       assert.equal(chat.init.body, JSON.stringify({ model: "deepseek-v4-flash", messages: [] }))
@@ -406,6 +461,10 @@ test("provider.models: live catalog maps rate/free; failure keeps magpie's list"
     assert.equal(out["claude-haiku-5.5"].api.id, "claude-haiku-5.5") // not the base model's
     assert.equal(out["solar-pro-4"].limit.context, 524288) // per-model limit, not the base's
     assert.equal(out["solar-pro-4"].tool_call, true)
+    assert.equal(out["particle"].attachment, true) // caps follow the model, not the base
+    assert.equal(out["deepseek-v4-flash"].attachment, false) // even when the base has images
+    assert.equal(out["claude-haiku-5.5"].attachment, false) // not in the caps table -> conservative
+    assert.equal(out["particle"].cost.input, 0)
   })
   await withFetch([], async () => {
     const hooks = await FreePiPlugin({})
