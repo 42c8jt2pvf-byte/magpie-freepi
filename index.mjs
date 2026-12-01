@@ -193,7 +193,27 @@ export const FreePiPlugin = async (input) => {
                 })
                 .catch(() => {})
             }
-            return doFetch(req, { ...init, headers })
+            const res = await doFetch(req, { ...init, headers })
+            // Forced-update gate: the server 426s every model when our pinned
+            // x-client-version is below its min (all models die at once, before
+            // routing). Translate it so the host/user sees the cause, and retry
+            // the version watcher immediately in case only the stale pin missed it.
+            if (res.status === 426) {
+              watchVersion().catch(() => {})
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    message:
+                      "free-pi 要求更新的客户端版本（插件将自动校准；若持续出现请更新本插件）。上游响应：" +
+                      (await res.text().catch(() => "")),
+                    type: "free_pi_error",
+                    code: "upgrade_required",
+                  },
+                }),
+                { status: 503, headers: { "content-type": "application/json" } },
+              )
+            }
+            return res
           },
         }
       },

@@ -343,6 +343,40 @@ test("loader.fetch (legacy api account): no bearer, no impression", async () => 
   })
 })
 
+test("loader.fetch: 426 upgrade_required becomes a 503 with a clear message and re-calibrates", async () => {
+  // the pin is module-level and earlier tests calibrate it; measure from here
+  const before = getClientVersion()
+  const bumped = before.split(".").map(Number)
+  bumped[bumped.length - 1] += 1
+  const next = bumped.join(".")
+  await withFetch(
+    [["/v1/chat/completions", () => json({ code: "upgrade_required", message: `below the required minimum (${next})` }, 426)]],
+    async (f) => {
+      const hooks = await FreePiPlugin({})
+      f.calls.length = 0
+      const f2 = mockFetch([
+        ["/client-version", () => json({ min: next, latest: next, models: [] })],
+        ["/v1/chat/completions", () => json({ code: "upgrade_required", message: `below the required minimum (${next})` }, 426)],
+      ])
+      globalThis.fetch = f2
+      try {
+        const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+        const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
+        assert.equal(res.status, 503) // not the bare 426 the host would treat as model-level
+        const body = await res.json()
+        assert.equal(body.error.code, "upgrade_required")
+        assert.match(body.error.message, new RegExp(next)) // upstream text preserved
+        await new Promise((r) => setTimeout(r, 30)) // the triggered watchVersion
+        assert.equal(getClientVersion(), next) // pin re-calibrated immediately
+      } finally {
+        globalThis.fetch = f
+        // restore the pin so the always-last calibrate test starts from a known value
+        calibrateClientVersion({ latest: before })
+      }
+    },
+  )
+})
+
 test("loader.fetch (options.direct): requests bypass the proxy chain", async () => {
   await withFetch(
     [
