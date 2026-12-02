@@ -70,4 +70,4 @@ test/                # node:test，mock fetch，不打真网
 
 ## License
 
-MIT
+Apache-2.0
