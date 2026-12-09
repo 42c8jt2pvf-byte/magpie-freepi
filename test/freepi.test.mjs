@@ -16,6 +16,7 @@ import {
   reportImpression,
 } from "../lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, parseCatalog } from "../lib/catalog.mjs"
+import { withUpstreamRetries } from "../lib/retry.mjs"
 
 // Hermetic state dir: the plugin resolves its per-install session id lazily at
 // call time, so pointing MAGPIE_FREEPI_DIR here keeps tests off the real HOME.
@@ -55,10 +56,12 @@ const SAMPLE_CATALOG = {
   min: "0.6.16",
   latest: "0.6.16",
   models: [
-    { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash · 1x usage" }, // no tilde
-    { id: "claude-haiku-5.5", name: "Claude Haiku 5.5 · ~2.0x usage" },
+    // structured fields (the current upstream shape, observed 2026-11-28)
+    { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash · 1x usage", display_name: "DeepSeek V4 Flash", free: true, usage_x: null },
+    { id: "claude-haiku-5.5", name: "Claude Haiku 5.5 · ~2.0x usage", display_name: "Claude Haiku 5.5", usage_x: "2.0" },
     { id: "claude-sonnet-5.5", name: "Claude Sonnet 5.5 · unavailable", unavailable: true },
-    { id: "gpt-6.1-sol-flex", name: "GPT-6.1 Sol Flex · slower · ~41x usage" },
+    { id: "abliterated-large-flash", name: "Abliterated Large Flash · ~20x usage", display_name: "Abliterated Large Flash", usage_x: "20", section: "defense" },
+    // name-only entries (older upstream shape) — the regex path must keep working
     { id: "particle", name: "Particle · ~1x usage" },
     { id: "solar-pro-4", name: "Solar Pro 4 · ~0.6x usage" },
     { nope: true },
@@ -100,16 +103,19 @@ test("clampIntervalMs: 5s floor, 60s ceiling, invalid -> 5s", () => {
   assert.equal(clampIntervalMs("7"), 7_000)
 })
 
-test("parseCatalog: filters unavailable, extracts rate/free, cleans names", () => {
+test("parseCatalog: structured fields first (free/usage_x/display_name/section), name regex as fallback", () => {
   const list = parseCatalog(SAMPLE_CATALOG)
   assert.equal(list.length, 5)
   const byId = Object.fromEntries(list.map((m) => [m.id, m]))
-  assert.equal(byId["deepseek-v4-flash"].rate, "1") // tilde-less "1x usage" still parses
-  assert.equal(byId["deepseek-v4-flash"].name, "DeepSeek V4 Flash")
-  assert.equal(byId["claude-haiku-5.5"].rate, "2.0")
+  // structured path
+  assert.equal(byId["deepseek-v4-flash"].rate, "1") // usage_x null falls back to the name regex
+  assert.equal(byId["deepseek-v4-flash"].free, true) // free:true structured flag
+  assert.equal(byId["claude-haiku-5.5"].rate, "2.0") // usage_x string
   assert.equal(byId["claude-haiku-5.5"].free, false)
+  assert.equal(byId["abliterated-large-flash"].section, "defense")
+  assert.equal(byId["abliterated-large-flash"].rate, "20")
+  // name-only fallback path
   assert.equal(byId["particle"].rate, "1")
-  assert.equal(byId["gpt-6.1-sol-flex"].rate, "41")
   assert.equal(byId["solar-pro-4"].rate, "0.6")
   assert.ok(!("claude-sonnet-5.5" in byId))
 })
@@ -120,11 +126,12 @@ test("parseCatalog: empty and malformed bodies yield empty list", () => {
   assert.deepEqual(parseCatalog({ models: "nope" }), [])
 })
 
-test("staticModels: one entry per fallback id, models.dev limits where mapped", () => {
+test("staticModels: one entry per fallback id, CLI-real limits (200K/32K)", () => {
   const models = _internal.staticModels()
   assert.equal(Object.keys(models).length, FALLBACK_MODEL_IDS.length)
-  assert.deepEqual(models["deepseek-v4-flash"].limit, MODEL_LIMITS["deepseek-v4-flash"])
-  assert.equal(models["particle"].limit.context, 128000) // unmapped -> conservative default
+  assert.deepEqual(models["deepseek-v4-flash"].limit, MODEL_LIMITS.default)
+  assert.equal(models["particle"].limit.context, 200_000) // CLI config, not models.dev's raw window
+  assert.equal(models["particle"].limit.output, 32_768)
   assert.equal(models["deepseek-v4-flash"].tool_call, true)
 })
 
@@ -491,9 +498,9 @@ test("provider.models: live catalog maps rate/free; failure keeps magpie's list"
     assert.ok(!("claude-sonnet-5.5" in out))
     assert.equal(out["claude-haiku-5.5"].rate, 2)
     assert.equal(out["deepseek-v4-flash"].rate, 1)
-    assert.equal(out["deepseek-v4-flash"].free, undefined) // no promo marker any more
+    assert.equal(out["deepseek-v4-flash"].free, true) // structured free:true from the catalog
     assert.equal(out["claude-haiku-5.5"].api.id, "claude-haiku-5.5") // not the base model's
-    assert.equal(out["solar-pro-4"].limit.context, 524288) // per-model limit, not the base's
+    assert.equal(out["solar-pro-4"].limit.context, 200_000) // CLI-real limit, not the base's
     assert.equal(out["solar-pro-4"].tool_call, true)
     assert.equal(out["particle"].attachment, true) // caps follow the model, not the base
     assert.equal(out["deepseek-v4-flash"].attachment, false) // even when the base has images
@@ -514,6 +521,70 @@ test("provider.models: live catalog maps rate/free; failure keeps magpie's list"
     const out = await hooks.provider.models(keep, { auth: { type: "oauth", access: "jwt" } })
     assert.equal(out, keep.models)
   })
+})
+
+// Keep last: mutates the module-level client-version pin.
+test("withUpstreamRetries: passes success and non-retryable errors through untouched", async () => {
+  const ok = new Response("{}", { status: 200 })
+  assert.equal(await withUpstreamRetries(async () => ok), ok)
+  const auth = json({ error: "bad token" }, 401) // 401 is magpie's signal, never retried here
+  assert.equal(await withUpstreamRetries(async () => auth), auth)
+  const quota = json({ code: "insufficient_credits" }, 402) // real quota state -> host failover
+  assert.equal(await withUpstreamRetries(async () => quota), quota)
+  let throws = 0
+  await assert.rejects(
+    withUpstreamRetries(async () => {
+      throws++
+      throw new Error("down")
+    }),
+    /down/,
+  )
+  assert.equal(throws, 2) // one transport retry, then surface
+})
+
+test("withUpstreamRetries: concurrent_session retries in place, ads_required once, concurrent bounded", async () => {
+  // session went stale upstream: first 409, then fine — no caller-visible error
+  let sessionCalls = 0
+  const recovered = await withUpstreamRetries(
+    async () => (++sessionCalls === 1 ? json({ code: "concurrent_session" }, 409) : json({ ok: true })),
+    { sleepImpl: noop },
+  )
+  assert.equal(recovered.status, 200)
+  assert.equal(sessionCalls, 2)
+  // ads gate disagreed: exactly one extra try, then the raw 403 goes back
+  let adsCalls = 0
+  const adsOut = await withUpstreamRetries(
+    async () => (++adsCalls < 3 ? json({ code: "ads_required" }, 403) : json({ ok: true })),
+    { sleepImpl: noop },
+  )
+  assert.equal(adsOut.status, 403) // never reached the would-be 200 on call 3
+  assert.equal(adsCalls, 2)
+  // same-account overlap: bounded retries then give up without hanging
+  let concurrentCalls = 0
+  const busy = await withUpstreamRetries(
+    async () => (++concurrentCalls, json({ code: "concurrent" }, 429)),
+    { sleepImpl: noop, attempts: 4 },
+  )
+  assert.equal(busy.status, 429)
+  assert.equal(concurrentCalls, 4)
+})
+
+test("loader.fetch: transient upstream 409/429 codes recover inside one call", async () => {
+  let n = 0
+  await withFetch(
+    [
+      ["/ads/next", () => json({ ad_id: "a1", click_token: "ct" })],
+      ["/ads/impression", () => json({ ok: true })],
+      ["/v1/chat/completions", () => (++n === 1 ? json({ code: "concurrent_session" }, 409) : json({ ok: true }))],
+    ],
+    async (f) => {
+      const hooks = await FreePiPlugin({})
+      const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+      const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
+      assert.equal(res.status, 200)
+      assert.equal(n, 2)
+    },
+  )
 })
 
 // Keep last: mutates the module-level client-version pin.

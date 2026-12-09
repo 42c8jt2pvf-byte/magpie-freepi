@@ -15,12 +15,13 @@ import {
   calibrateClientVersion,
 } from "./lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
+import { withUpstreamRetries } from "./lib/retry.mjs"
 
 const PROVIDER = "freepi"
 
-// Catalog entries carry no limits; models.dev (via stats_id) fills most, the rest
-// stay conservative until measured — the upstream may still cap per request.
-const DEFAULT_LIMIT = { context: 128000, output: 16384 }
+// Catalog entries carry no limits; every model follows the CLI's real config
+// (200K context / 32K output) except the small-window outlier.
+const DEFAULT_LIMIT = { context: 200_000, output: 32_768 }
 const limitFor = (id) => MODEL_LIMITS[id] ?? DEFAULT_LIMIT
 
 // magpie reads the top-level reasoning/attachment/modalities fields of a model
@@ -183,17 +184,22 @@ export const FreePiPlugin = async (input) => {
           async fetch(req, init) {
             const headers = new Headers(init?.headers)
             for (const [k, v] of Object.entries(authHeaders(token, sessionId))) headers.set(k, v)
-            // Ad gate: upstream 403s logged-in completions (ads_required) unless banner
-            // impressions are reported. Fire-and-forget so an ads hiccup never delays
-            // or breaks a request; anonymous (trial) requests skip it entirely.
-            if (token) {
-              reportImpression(token, { fetchImpl: doFetch, sessionId })
-                .then((n) => {
-                  adCount += n
-                })
-                .catch(() => {})
+            const send = () => {
+              // Ad gate: the upstream 403s completions (ads_required) unless banner
+              // impressions are reported. Fire-and-forget so an ads hiccup never
+              // delays or breaks a request; anonymous requests skip it entirely.
+              if (token) {
+                reportImpression(token, { fetchImpl: doFetch, sessionId })
+                  .then((n) => {
+                    adCount += n
+                  })
+                  .catch(() => {})
+              }
+              return doFetch(req, { ...init, headers })
             }
-            const res = await doFetch(req, { ...init, headers })
+            // Retry what recovers by itself (upstream hiccup, transient lane
+            // states); magpie still sees genuine errors for its own failover.
+            const res = await withUpstreamRetries(send)
             // Forced-update gate: the server 426s every model when our pinned
             // x-client-version is below its min (all models die at once, before
             // routing). Translate it so the host/user sees the cause, and retry
