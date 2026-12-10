@@ -46,6 +46,7 @@ magpie provider test freepi
 |---|---|---|
 | `direct` | `false` | `true` 时绕过 magpie 代理链直连上游 |
 | `adCount` | `true` | 在账号卡片以 aside 窗口显示本次运行已上报的广告曝光数（不参与路由） |
+| `reanchor` | `true` | 当最新一条 `user` 消息只是框架提醒（「The user hasn't heard from you…」「# Environment update」）时，把最近一次真实请求的尾部重述进这条消息，避免模型回「没有收到任务」；正常轮次原样透传。`MAGPIE_FREEPI_REANCHOR=0` 可关闭用于 A/B |
 
 ## 免责声明
 

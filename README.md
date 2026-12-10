@@ -46,6 +46,7 @@ Set as JSON under Plugins → Installed → freepi options (or `magpie plugin op
 |---|---|---|
 | `direct` | `false` | Bypass magpie's proxy chain and hit the upstream directly |
 | `adCount` | `true` | Show an aside window with this run's reported impression count (never used by routing) |
+| `reanchor` | `true` | When the newest `user` message is only a harness nudge ("The user hasn't heard from you…", "# Environment update"), restate the tail of the last real request inside that message so the model cannot answer "no task given". Normal turns pass through untouched. `MAGPIE_FREEPI_REANCHOR=0` disables it for A/B runs |
 
 ## Disclaimer
 

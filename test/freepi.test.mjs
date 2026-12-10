@@ -17,6 +17,7 @@ import {
 } from "../lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, parseCatalog } from "../lib/catalog.mjs"
 import { withUpstreamRetries } from "../lib/retry.mjs"
+import { isNotice, reanchorMessages } from "../lib/prompt.mjs"
 
 // Hermetic state dir: the plugin resolves its per-install session id lazily at
 // call time, so pointing MAGPIE_FREEPI_DIR here keeps tests off the real HOME.
@@ -594,4 +595,197 @@ test("calibrateClientVersion: numeric compare, garbage ignored, never downgrades
   assert.equal(calibrateClientVersion({ min: "nope" }), "0.10.0") // NaN compares falsy: ignored
   assert.equal(calibrateClientVersion({ latest: "0.11.0-beta" }), "0.11.0-beta")
   assert.equal(getClientVersion(), "0.11.0-beta")
+})
+
+// --- prompt repair -----------------------------------------------------------
+
+const C16_TASK =
+  "对照 `资料包-交接说明.md` 与 `备注.md` 的全部硬约束，我把本地 `<C:/DDDD/Agent Work/Work work work/车垫子方案/零跑C16_电商图_加高侧围版/>` 重新逐项验收了一遍，结论如下：\n\n### 验收结果总览\n\n| 验收项 | 需求基线 | 实测结果 | 状态 |\n\n验收下，照片嵌到会话里"
+
+const ENV_BLOCK =
+  "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: C:\DDDD\Agent Work\n - Platform: win32"
+
+test("isNotice: nudges and reminder-only messages count, a request does not", () => {
+  assert.equal(isNotice("The user hasn't heard from you in a while. As you continue, keep them updated."), true)
+  assert.equal(isNotice("# Environment update\n - Primary working directory: C:\DDDD\Agent Work"), true)
+  assert.equal(isNotice("<system-reminder>\nNote: something changed\n</system-reminder>"), true)
+  assert.equal(isNotice("继续"), false)
+  assert.equal(isNotice(C16_TASK), false)
+})
+
+test("reanchorMessages: restates the task when only nudges trail it", () => {
+  const messages = [
+    { role: "user", content: C16_TASK },
+    { role: "user", content: ENV_BLOCK },
+    { role: "assistant", content: "我先看看目录。" },
+    { role: "tool", content: "total 12" },
+    { role: "user", content: "The user hasn't heard from you in a while. As you continue, keep them updated." },
+    { role: "user", content: "# Environment update\n - Primary working directory: C:\DDDD\Agent Work\车垫子方案 (was C:\DDDD\Agent Work)" },
+  ]
+  const { applied, messages: out } = reanchorMessages(messages)
+  assert.equal(applied, true)
+  assert.equal(out.length, messages.length)
+  assert.equal(out.at(-1).role, "user")
+  assert.ok(out.at(-1).content.includes("验收下，照片嵌到会话里"))
+  // the original conversation is untouched
+  assert.equal(out[0], messages[0])
+  assert.equal(messages.length, 6)
+})
+
+test("reanchorMessages: a real last request is left alone", () => {
+  const messages = [
+    { role: "user", content: C16_TASK },
+    { role: "assistant", content: "好的。" },
+    { role: "user", content: "继续" },
+  ]
+  assert.equal(reanchorMessages(messages).applied, false)
+})
+
+test("reanchorMessages: nothing to restate when no earlier request exists", () => {
+  const messages = [
+    { role: "user", content: ENV_BLOCK },
+    { role: "user", content: "The user hasn't heard from you in a while." },
+  ]
+  assert.equal(reanchorMessages(messages).applied, false)
+})
+
+test("reanchorMessages: injected context blocks are not mistaken for the task", () => {
+  const messages = [
+    { role: "user", content: "The following skills are available for use with the Skill tool:\n" + "x".repeat(400) },
+    { role: "user", content: "Today's date is 2026-12-10." },
+    { role: "user", content: "The user hasn't heard from you in a while." },
+  ]
+  assert.equal(reanchorMessages(messages).applied, false)
+})
+
+test("reanchorMessages: a long request keeps its head and its instruction", () => {
+  const filler = "这是一段很长的中间内容，用来把消息撑长。".repeat(200)
+  const task = "开头的要求：保持 6 座双头枕。" + filler + "最后的要求：验收下，照片嵌到会话里"
+  const { applied, messages } = reanchorMessages([
+    { role: "user", content: task },
+    { role: "user", content: "The user hasn't heard from you in a while." },
+  ])
+  assert.equal(applied, true)
+  const appended = messages.at(-1).content
+  assert.ok(appended.length < 1300)
+  assert.ok(appended.includes("开头的要求"))
+  assert.ok(appended.includes("验收下，照片嵌到会话里"))
+})
+
+test("loader.fetch: repairs the malformed prompt before it reaches upstream", async () => {
+  await withFetch([["/v1/chat/completions", () => json({ choices: [] })]], async (f) => {
+    const hooks = await FreePiPlugin({})
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    const body = {
+      model: "deepseek-v4.1-flash",
+      messages: [
+        { role: "user", content: C16_TASK },
+        { role: "user", content: ENV_BLOCK },
+        { role: "user", content: "The user hasn't heard from you in a while." },
+      ],
+    }
+    await wrapped(`${BASE}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "999" },
+      body: JSON.stringify(body),
+    })
+    const chat = f.calls.find((c) => c.url.includes("/v1/chat/completions"))
+    const sent = JSON.parse(chat.init.body)
+    assert.equal(sent.messages.length, 3)
+    assert.ok(sent.messages.at(-1).content.includes("验收下，照片嵌到会话里"))
+    assert.ok(sent.messages.at(-1).content.includes("The user hasn't heard from you"))
+    assert.equal(chat.headers["content-length"], undefined)
+  })
+})
+
+test("loader.fetch: reanchor=false forwards the body verbatim", async () => {
+  await withFetch([["/v1/chat/completions", () => json({ choices: [] })]], async (f) => {
+    const hooks = await FreePiPlugin({ magpie: { options: { reanchor: false } } })
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    const body = {
+      model: "deepseek-v4.1-flash",
+      messages: [
+        { role: "user", content: C16_TASK },
+        { role: "user", content: "The user hasn't heard from you in a while." },
+      ],
+    }
+    await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: JSON.stringify(body) })
+    const chat = f.calls.find((c) => c.url.includes("/v1/chat/completions"))
+    assert.deepEqual(JSON.parse(chat.init.body), body)
+  })
+})
+
+test("loader.fetch: repairs a request body handed over as bytes", async () => {
+  await withFetch([["/v1/chat/completions", () => json({ choices: [] })]], async (f) => {
+    const hooks = await FreePiPlugin({})
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    const body = {
+      model: "deepseek-v4.1-flash",
+      messages: [
+        { role: "user", content: C16_TASK },
+        { role: "user", content: "The user hasn't heard from you in a while." },
+      ],
+    }
+    await wrapped(`${BASE}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: new TextEncoder().encode(JSON.stringify(body)),
+    })
+    const chat = f.calls.find((c) => c.url.includes("/v1/chat/completions"))
+    const sent = JSON.parse(chat.init.body)
+    assert.equal(sent.messages.length, 2)
+    assert.ok(sent.messages.at(-1).content.includes("验收下，照片嵌到会话里"))
+  })
+})
+
+test("loader.fetch: repairs a request body handed over as a stream", async () => {
+  await withFetch([["/v1/chat/completions", () => json({ choices: [] })]], async (f) => {
+    const hooks = await FreePiPlugin({})
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    const body = {
+      model: "deepseek-v4.1-flash",
+      messages: [
+        { role: "user", content: C16_TASK },
+        { role: "user", content: "The user hasn't heard from you in a while." },
+      ],
+    }
+    const bytes = new TextEncoder().encode(JSON.stringify(body))
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, 20))
+        controller.enqueue(bytes.slice(20))
+        controller.close()
+      },
+    })
+    await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: stream })
+    const chat = f.calls.find((c) => c.url.includes("/v1/chat/completions"))
+    const sent = JSON.parse(chat.init.body)
+    assert.equal(sent.messages.length, 2)
+    assert.ok(sent.messages.at(-1).content.includes("验收下，照片嵌到会话里"))
+  })
+})
+
+test("loader.fetch: repairs a body that only exists on the Request object", async () => {
+  await withFetch([["api.freepi.ai/v1/chat/completions", () => json({ choices: [] })]], async (f) => {
+    const hooks = await FreePiPlugin({})
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    const body = {
+      model: "deepseek-v4.1-flash",
+      messages: [
+        { role: "user", content: C16_TASK },
+        { role: "user", content: "The user hasn't heard from you in a while." },
+      ],
+    }
+    const req = new Request("https://api.freepi.ai/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })
+    await wrapped(req, { method: "POST" })
+    const chat = [...f.calls].reverse().find((c) => typeof c.init.body === "string" && c.init.body.includes('"messages"'))
+    assert.ok(chat, "no chat call reached the transport")
+    const sent = JSON.parse(chat.init.body)
+    assert.equal(sent.messages.length, 2)
+    assert.ok(sent.messages.at(-1).content.includes("验收下，照片嵌到会话里"))
+  })
 })

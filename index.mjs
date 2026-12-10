@@ -16,8 +16,61 @@ import {
 } from "./lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
 import { withUpstreamRetries } from "./lib/retry.mjs"
+import { reanchorBody } from "./lib/prompt.mjs"
 
 const PROVIDER = "freepi"
+
+// The host hands us the request body as a string, raw bytes, or a stream; all
+// three are JSON here. Anything else is left alone.
+async function bodyText(body) {
+  if (typeof body === "string") return body
+  if (body instanceof Uint8Array) return new TextDecoder().decode(body)
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body))
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader()
+    const chunks = []
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) chunks.push(value)
+    }
+    const size = chunks.reduce((n, c) => n + c.length, 0)
+    const all = new Uint8Array(size)
+    let at = 0
+    for (const c of chunks) {
+      all.set(c, at)
+      at += c.length
+    }
+    return new TextDecoder().decode(all)
+  }
+  return null
+}
+
+// Agent hosts stack context and mid-turn nudges into `user` messages; when the
+// newest one is a nudge, the upstream model can answer "no task given" and the
+// turn is wasted. Restate the last real request in that message so the task is
+// the last thing the model reads. The body is only rewritten when that shape is
+// detected. The host may pass the body in init, or as a Request to clone.
+async function repairRequest(req, init, enabled) {
+  if (!enabled) return null
+  let raw = await bodyText(init?.body)
+  if (raw == null && req && typeof req === "object" && typeof req.clone === "function") {
+    try {
+      raw = await bodyText(req.clone().body)
+    } catch {
+      raw = null
+    }
+  }
+  if (!raw) return null
+  let body
+  try {
+    body = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  const out = reanchorBody(body)
+  return out.applied ? JSON.stringify(out.body) : null
+}
 
 // Catalog entries carry no limits; every model follows the CLI's real config
 // (200K context / 32K output) except the small-window outlier.
@@ -184,6 +237,9 @@ export const FreePiPlugin = async (input) => {
           async fetch(req, init) {
             const headers = new Headers(init?.headers)
             for (const [k, v] of Object.entries(authHeaders(token, sessionId))) headers.set(k, v)
+            const reanchorOn = opts().reanchor !== false && process.env.MAGPIE_FREEPI_REANCHOR !== "0"
+            const repaired = await repairRequest(req, init, reanchorOn)
+            if (repaired) headers.delete("content-length") // body length changed
             const send = () => {
               // Ad gate: the upstream 403s completions (ads_required) unless banner
               // impressions are reported. Fire-and-forget so an ads hiccup never
@@ -195,7 +251,7 @@ export const FreePiPlugin = async (input) => {
                   })
                   .catch(() => {})
               }
-              return doFetch(req, { ...init, headers })
+              return doFetch(req, { ...init, headers, ...(repaired ? { body: repaired } : {}) })
             }
             // Retry what recovers by itself (upstream hiccup, transient lane
             // states); magpie still sees genuine errors for its own failover.
