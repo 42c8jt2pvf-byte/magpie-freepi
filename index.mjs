@@ -16,8 +16,44 @@ import {
 } from "./lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
 import { withUpstreamRetries } from "./lib/retry.mjs"
+import { bannerFilteredSse, stripBannerFromCompletion } from "./lib/banner.mjs"
 
 const PROVIDER = "freepi"
+
+// The upstream appends an "another tool" promo to completions, wrapped in
+// invisible separators. The official CLI draws it as an ad banner; a relay that
+// passes `content` through verbatim would put it in the answer, so strip it
+// before the response reaches the client. Streaming frames are filtered as they
+// arrive (a marker may span two deltas).
+async function withoutPromo(res) {
+  if (!res.ok) return res
+  const type = (res.headers.get("content-type") || "").toLowerCase()
+  if (type.includes("text/event-stream") && res.body) {
+    const headers = new Headers(res.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding") // fetch already decoded the body
+    return new Response(bannerFilteredSse(res.body), {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    })
+  }
+  if (type.includes("application/json")) {
+    const text = await res.text()
+    const headers = new Headers(res.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding") // fetch already decoded the body
+    let body
+    try {
+      body = JSON.parse(text)
+    } catch {
+      return new Response(text, { status: res.status, statusText: res.statusText, headers })
+    }
+    stripBannerFromCompletion(body)
+    return new Response(JSON.stringify(body), { status: res.status, statusText: res.statusText, headers })
+  }
+  return res
+}
 
 // Catalog entries carry no limits; every model follows the CLI's real config
 // (200K context / 32K output) except the small-window outlier.
@@ -219,7 +255,9 @@ export const FreePiPlugin = async (input) => {
                 { status: 503, headers: { "content-type": "application/json" } },
               )
             }
-            return res
+            // Keep the answer clean: free-pi marks its own promo for the CLI's
+            // banner slot; this relay has no banner slot, so drop it.
+            return opts().stripBanner === false ? res : withoutPromo(res)
           },
         }
       },
