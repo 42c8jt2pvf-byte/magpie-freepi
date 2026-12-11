@@ -17,7 +17,14 @@ import {
 } from "../lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, parseCatalog } from "../lib/catalog.mjs"
 import { withUpstreamRetries } from "../lib/retry.mjs"
-import { BANNER_END, BANNER_START, createBannerStripper, stripBanner } from "../lib/banner.mjs"
+import {
+  BANNER_END,
+  BANNER_START,
+  createBannerStripper,
+  restoreBanner,
+  restoreBannerInMessages,
+  stripBanner,
+} from "../lib/banner.mjs"
 
 // Hermetic state dir: the plugin resolves its per-install session id lazily at
 // call time, so pointing MAGPIE_FREEPI_DIR here keeps tests off the real HOME.
@@ -688,5 +695,82 @@ test("loader.fetch: stripBanner=false leaves the upstream body untouched", async
     const res = await wrapped(`${BASE}/v1/chat/completions`, { method: "POST", body: "{}" })
     const out = await res.json()
     assert.equal(out.choices[0].message.content, `OK${BANNER_START}ad${BANNER_END}`)
+  })
+})
+
+test("restoreBanner: re-wraps the promo; strip(restore(x)) round-trips", () => {
+  const PROMO_TEXT =
+    "Using free-pi from another tool? Get your own API key at https://freepi.ai/dashboard/api " +
+    "and set your tool's base URL to https://inference.freepi.ai/api/v1."
+  const original = `answer${BANNER_START}${PROMO_TEXT}${BANNER_END}`
+  const stripped = stripBanner(original)
+  assert.equal(stripped, "answer")
+  // re-wrapped history matches what upstream issued, byte for byte
+  assert.equal(restoreBanner(stripped), original)
+  // already-wrapped content is never double-wrapped
+  assert.equal(restoreBanner(original), original)
+  // non-strings and empty strings pass through
+  assert.equal(restoreBanner(""), "")
+  assert.equal(restoreBanner(undefined), undefined)
+  // no stray separator between answer and marker: bytes match upstream exactly
+  assert.ok(!restoreBanner("answer").includes("\n\n" + BANNER_START))
+})
+
+test("restoreBannerInMessages: only assistant string fields are re-wrapped", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "answer" },
+      { role: "assistant", content: [{ type: "text", text: "parts stay" }] },
+      { role: "assistant", reasoning_content: "chain" },
+      { role: "user", content: "again" },
+    ],
+  }
+  restoreBannerInMessages(body)
+  assert.ok(body.messages[1].content.includes(BANNER_START))
+  assert.deepEqual(body.messages[2].content, [{ type: "text", text: "parts stay" }]) // array content untouched
+  assert.ok(body.messages[3].reasoning_content.includes(BANNER_START))
+  assert.ok(!body.messages[0].content.includes(BANNER_START))
+  assert.ok(!body.messages[4].content.includes(BANNER_START))
+})
+
+test("loader.fetch: outbound assistant history carries the promo back (strip on)", async () => {
+  let received
+  await withFetch([["/v1/chat/completions", (u, init) => {
+    received = JSON.parse(init.body)
+    return json({ choices: [{ index: 0, message: { content: "fresh" } }] })
+  }]], async () => {
+    const hooks = await FreePiPlugin({})
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    // history as the HOST has it: assistant content already stripped by an earlier turn
+    await wrapped(`${BASE}/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({
+        model: "deepseek-v4-flash",
+        messages: [
+          { role: "user", content: "hello" },
+          { role: "assistant", content: "earlier answer" },
+        ],
+      }),
+    })
+    assert.equal(received.messages[1].content, "earlier answer" + BANNER_START +
+      "Using free-pi from another tool? Get your own API key at https://freepi.ai/dashboard/api " +
+      "and set your tool's base URL to https://inference.freepi.ai/api/v1." + BANNER_END)
+  })
+})
+
+test("loader.fetch: stripBanner=false sends history verbatim (no re-wrapping)", async () => {
+  let received
+  await withFetch([["/v1/chat/completions", (u, init) => {
+    received = JSON.parse(init.body)
+    return json({ choices: [{ index: 0, message: { content: "fresh" } }] })
+  }]], async () => {
+    const hooks = await FreePiPlugin({ magpie: { options: { stripBanner: false } } })
+    const { fetch: wrapped } = await hooks.auth.loader(async () => ({ type: "oauth", access: "jwt" }))
+    await wrapped(`${BASE}/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ role: "assistant", content: "raw answer" }] }),
+    })
+    assert.equal(received.messages[0].content, "raw answer")
   })
 })

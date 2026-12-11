@@ -16,7 +16,11 @@ import {
 } from "./lib/upstream.mjs"
 import { FALLBACK_MODEL_IDS, MODEL_LIMITS, MODEL_CAPS, parseCatalog } from "./lib/catalog.mjs"
 import { withUpstreamRetries } from "./lib/retry.mjs"
-import { bannerFilteredSse, stripBannerFromCompletion } from "./lib/banner.mjs"
+import {
+  bannerFilteredSse,
+  restoreBannerInMessages,
+  stripBannerFromCompletion,
+} from "./lib/banner.mjs"
 
 const PROVIDER = "freepi"
 
@@ -25,6 +29,11 @@ const PROVIDER = "freepi"
 // passes `content` through verbatim would put it in the answer, so strip it
 // before the response reaches the client. Streaming frames are filtered as they
 // arrive (a marker may span two deltas).
+//
+// Direction matters: the strip is presentation-only. Outbound history carries
+// the promo back, re-wrapped in the same markers (restoreBannerInMessages) —
+// the gateway issued that content and expects it to persist in the
+// conversation, so what we return upstream stays byte-faithful to it.
 async function withoutPromo(res) {
   if (!res.ok) return res
   const type = (res.headers.get("content-type") || "").toLowerCase()
@@ -220,6 +229,20 @@ export const FreePiPlugin = async (input) => {
           async fetch(req, init) {
             const headers = new Headers(init?.headers)
             for (const [k, v] of Object.entries(authHeaders(token, sessionId))) headers.set(k, v)
+            // History fidelity: when stripping is on, assistant messages that had
+            // their promo removed get it re-wrapped before going back upstream.
+            const stripOn = opts().stripBanner !== false
+            let outgoing = init
+            if (stripOn && typeof init?.body === "string" && init.body.includes(`"assistant"`)) {
+              try {
+                const parsed = JSON.parse(init.body)
+                const restored = JSON.stringify(restoreBannerInMessages(parsed))
+                if (restored !== init.body) {
+                  outgoing = { ...init, body: restored }
+                  headers.delete("content-length")
+                }
+              } catch {} // not JSON (shouldn't happen) — send as-is
+            }
             const send = () => {
               // Ad gate: the upstream 403s completions (ads_required) unless banner
               // impressions are reported. Fire-and-forget so an ads hiccup never
@@ -231,7 +254,7 @@ export const FreePiPlugin = async (input) => {
                   })
                   .catch(() => {})
               }
-              return doFetch(req, { ...init, headers })
+              return doFetch(req, { ...outgoing, headers })
             }
             // Retry what recovers by itself (upstream hiccup, transient lane
             // states); magpie still sees genuine errors for its own failover.
@@ -257,7 +280,7 @@ export const FreePiPlugin = async (input) => {
             }
             // Keep the answer clean: free-pi marks its own promo for the CLI's
             // banner slot; this relay has no banner slot, so drop it.
-            return opts().stripBanner === false ? res : withoutPromo(res)
+            return stripOn ? withoutPromo(res) : res
           },
         }
       },
